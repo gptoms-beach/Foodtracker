@@ -29,10 +29,15 @@ function extractJson(message) {
 }
 
 app.post("/api/parse-meal", async (req, res) => {
-  const { text } = req.body || {};
+  const { text, eatingOut, restaurant } = req.body || {};
   if (!text || typeof text !== "string") {
     return res.status(400).json({ error: "Missing 'text' in request body" });
   }
+  const eatingOutContext = !eatingOut
+    ? ""
+    : restaurant && String(restaurant).trim()
+      ? ` This meal was eaten at ${String(restaurant).trim()}. Account for that restaurant's typical cooking style if you know it (or general restaurant practices otherwise) — extra oil, butter, cream, sugar, sauces, and larger portions than a home-cooked version — when estimating.`
+      : ` This meal was eaten at a restaurant, not home-cooked. Account for typical restaurant cooking practices — extra oil, butter, cream, sugar, sauces, and larger portions than a home-cooked version — when estimating.`;
   try {
     const message = await anthropic.messages.create({
       model: MODEL,
@@ -41,7 +46,7 @@ app.post("/api/parse-meal", async (req, res) => {
         {
           role: "user",
           content:
-            `Estimate nutrition for this meal description: "${text}". ` +
+            `Estimate nutrition for this meal description: "${text}".${eatingOutContext} ` +
             `Respond with ONLY raw JSON, no markdown, no preamble, in this exact shape: ` +
             `{"name": "short meal name", "calories": number, "protein": number}. ` +
             `Use reasonable typical portion sizes if unspecified. Numbers only, no units.`,
@@ -129,6 +134,42 @@ app.post("/api/scan-label", async (req, res) => {
   } catch (err) {
     console.error("scan-label failed:", err.message);
     res.status(502).json({ error: "Couldn't read that photo" });
+  }
+});
+
+app.get("/api/lookup-barcode/:code", async (req, res) => {
+  const { code } = req.params;
+  if (!/^\d{6,14}$/.test(code)) {
+    return res.status(400).json({ error: "Invalid barcode" });
+  }
+  try {
+    const offRes = await fetch(
+      `https://world.openfoodfacts.org/api/v2/product/${code}.json?fields=product_name,brands,serving_size,nutriments`,
+      { headers: { "User-Agent": "PlateLog/1.0 (personal nutrition tracker)" } }
+    );
+    if (!offRes.ok) throw new Error(`Open Food Facts request failed: ${offRes.status}`);
+    const data = await offRes.json();
+    if (data.status !== 1 || !data.product) {
+      return res.status(404).json({ error: "Product not found" });
+    }
+    const p = data.product;
+    const n = p.nutriments || {};
+    const perServing = n["energy-kcal_serving"] != null && n["proteins_serving"] != null;
+    const calories = perServing ? n["energy-kcal_serving"] : n["energy-kcal_100g"];
+    const protein = perServing ? n["proteins_serving"] : n["proteins_100g"];
+    if (calories == null || protein == null) {
+      return res.status(422).json({ error: "Nutrition data incomplete for this product" });
+    }
+    res.json({
+      name: [p.product_name, p.brands].filter(Boolean).join(" — ") || "Scanned item",
+      calories: Math.round(calories),
+      protein: Math.round(protein),
+      servingSize: p.serving_size || null,
+      perServing,
+    });
+  } catch (err) {
+    console.error("lookup-barcode failed:", err.message);
+    res.status(502).json({ error: "Couldn't look up that barcode" });
   }
 });
 

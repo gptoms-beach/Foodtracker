@@ -9,8 +9,8 @@ async function post(path, body) {
   return data;
 }
 
-export function parseMeal(text) {
-  return post("/api/parse-meal", { text });
+export function parseMeal(text, { eatingOut, restaurant } = {}) {
+  return post("/api/parse-meal", { text, eatingOut, restaurant });
 }
 
 export function suggestMeals({ remainingCalories, remainingProtein, goalCalories, goalProtein }) {
@@ -19,4 +19,11 @@ export function suggestMeals({ remainingCalories, remainingProtein, goalCalories
 
 export function scanLabel({ image, mediaType }) {
   return post("/api/scan-label", { image, mediaType });
+}
+
+export async function lookupBarcode(code) {
+  const res = await fetch(`/api/lookup-barcode/${encodeURIComponent(code)}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Lookup failed");
+  return data;
 }

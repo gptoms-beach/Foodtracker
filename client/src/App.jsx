@@ -1,37 +1,54 @@
-import React, { useState, useEffect, useCallback } from "react";
-import { ChevronLeft, ChevronRight, Plus, Settings, Trash2, Sparkles, Loader2, Camera } from "lucide-react";
+import React, { useState, useEffect, useCallback, useMemo, Suspense, lazy } from "react";
+import { ChevronLeft, ChevronRight, Plus, Settings, Trash2, Sparkles, Loader2, Camera, RotateCcw, UtensilsCrossed } from "lucide-react";
 import { COLORS, mono, display } from "./theme.js";
-import { todayKey, fmtHeader, uid, fileToBase64 } from "./utils.js";
+import { todayKey, fmtHeader, uid, fileToBase64, dateWithOffset, MEAL_TYPES, MEAL_LABELS, autoMealType, nextMealType } from "./utils.js";
 import { readJSON, writeJSON } from "./storage.js";
+import { bumpFrequency, topFrequent } from "./frequency.js";
+import { getWeeklyAverage } from "./stats.js";
 import { parseMeal, suggestMeals, scanLabel } from "./api.js";
 import StatCard from "./components/StatCard.jsx";
 import Modal from "./components/Modal.jsx";
 import Field from "./components/Field.jsx";
 import GoalEditor from "./components/GoalEditor.jsx";
+import EntryRow from "./components/EntryRow.jsx";
+import MealTypePicker from "./components/MealTypePicker.jsx";
+import Toast from "./components/Toast.jsx";
+
+// The barcode decoder library is sizeable and only needed once someone opens
+// the scanner, so keep it out of the main bundle.
+const ScannerModal = lazy(() => import("./components/ScannerModal.jsx"));
 
 const DEFAULT_GOALS = { calories: 2200, protein: 180 };
+const EMPTY_MANUAL_FORM = { name: "", calories: "", protein: "", mealType: null, eatingOut: false, restaurant: "", saveFav: false };
 
 export default function App() {
   const [date, setDate] = useState(new Date());
   const [goals, setGoals] = useState(() => readJSON("settings", DEFAULT_GOALS));
   const [entries, setEntries] = useState([]);
+  const [frequency, setFrequency] = useState(() => readJSON("frequency", {}));
   const [showSettings, setShowSettings] = useState(false);
   const [showManual, setShowManual] = useState(false);
   const [quickText, setQuickText] = useState("");
   const [parsing, setParsing] = useState(false);
   const [parseError, setParseError] = useState("");
+  const [eatingOut, setEatingOut] = useState(false);
+  const [restaurant, setRestaurant] = useState("");
   const [suggestions, setSuggestions] = useState(null);
   const [suggesting, setSuggesting] = useState(false);
   const [suggestError, setSuggestError] = useState("");
-  const [manualForm, setManualForm] = useState({ name: "", calories: "", protein: "", saveFav: false });
+  const [manualForm, setManualForm] = useState(EMPTY_MANUAL_FORM);
   const [favorites, setFavorites] = useState(() => readJSON("favorites", []));
   const [showAddFavorite, setShowAddFavorite] = useState(false);
   const [favForm, setFavForm] = useState({ name: "", calories: "", protein: "" });
+  const [showScanner, setShowScanner] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState("");
+  const [toast, setToast] = useState(null); // { message, onUndo }
   const fileInputRef = React.useRef(null);
+  const toastTimerRef = React.useRef(null);
 
   const dayKey = todayKey(date);
+  const prevDayKey = todayKey(dateWithOffset(date, -1));
 
   // load day entries whenever date changes
   useEffect(() => {
@@ -56,36 +73,109 @@ export default function App() {
     writeJSON("favorites", next);
   };
 
+  const showToast = (message, onUndo) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ message, onUndo });
+    toastTimerRef.current = setTimeout(() => setToast(null), 5000);
+  };
+  const dismissToast = () => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast(null);
+  };
+
   const addFavorite = (fav) => persistFavorites([...favorites, { id: uid(), ...fav }]);
-  const removeFavorite = (id) => persistFavorites(favorites.filter((f) => f.id !== id));
+  const removeFavorite = (id) => {
+    const idx = favorites.findIndex((f) => f.id === id);
+    if (idx === -1) return;
+    const removed = favorites[idx];
+    persistFavorites(favorites.filter((f) => f.id !== id));
+    showToast(`"${removed.name}" removed from saved meals`, () => {
+      setFavorites((current) => {
+        const restored = [...current.slice(0, idx), removed, ...current.slice(idx)];
+        writeJSON("favorites", restored);
+        return restored;
+      });
+    });
+  };
   const logFavorite = (fav) => addEntry({ name: fav.name, calories: fav.calories, protein: fav.protein });
 
   const consumedCal = entries.reduce((s, e) => s + e.calories, 0);
   const consumedProtein = entries.reduce((s, e) => s + e.protein, 0);
 
+  // `entries` isn't read directly, but today's entries live in the same
+  // storage getWeeklyAverage reads — recompute whenever they change.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const weeklyAvg = useMemo(() => getWeeklyAverage(date), [date, entries]);
+
   const addEntry = (entry) => {
-    const next = [
-      ...entries,
-      { id: uid(), time: new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }), ...entry },
-    ];
-    persistEntries(next);
+    const withDefaults = {
+      id: uid(),
+      time: new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
+      mealType: autoMealType(),
+      eatingOut: false,
+      restaurant: "",
+      ...entry,
+    };
+    persistEntries([...entries, withDefaults]);
+    setFrequency(bumpFrequency(withDefaults));
+    return withDefaults;
   };
-  const deleteEntry = (id) => persistEntries(entries.filter((e) => e.id !== id));
+
+  const deleteEntry = (id) => {
+    const idx = entries.findIndex((e) => e.id === id);
+    if (idx === -1) return;
+    const removed = entries[idx];
+    const removedDayKey = dayKey;
+    persistEntries(entries.filter((e) => e.id !== id));
+    showToast(`"${removed.name}" deleted`, () => {
+      const current = readJSON(`log:${removedDayKey}`, []);
+      const restored = [...current.slice(0, idx), removed, ...current.slice(idx)];
+      writeJSON(`log:${removedDayKey}`, restored);
+      if (dayKey === removedDayKey) setEntries(restored);
+    });
+  };
+
+  const cycleMeal = (id) => {
+    persistEntries(entries.map((e) => (e.id === id ? { ...e, mealType: nextMealType(e.mealType || "snack") } : e)));
+  };
 
   const shiftDay = (delta) => {
-    const d = new Date(date);
-    d.setDate(d.getDate() + delta);
-    setDate(d);
+    setDate((d) => dateWithOffset(d, delta));
   };
+
+  const prevDayEntries = readJSON(`log:${prevDayKey}`, []);
+  const copyPrevDay = () => {
+    if (prevDayEntries.length === 0) return;
+    const copied = prevDayEntries.map((e) => ({ ...e, id: uid() }));
+    persistEntries([...entries, ...copied]);
+    let freq = readJSON("frequency", {});
+    copied.forEach((e) => {
+      freq = bumpFrequency(e);
+    });
+    setFrequency(freq);
+  };
+
+  const quickAccess = useMemo(
+    () => topFrequent(frequency, favorites.map((f) => f.name)),
+    [frequency, favorites]
+  );
 
   const handleQuickAdd = async () => {
     if (!quickText.trim()) return;
     setParsing(true);
     setParseError("");
     try {
-      const result = await parseMeal(quickText);
-      addEntry({ name: result.name || quickText, calories: Math.round(result.calories), protein: Math.round(result.protein) });
+      const result = await parseMeal(quickText, { eatingOut, restaurant: restaurant.trim() });
+      addEntry({
+        name: result.name || quickText,
+        calories: Math.round(result.calories),
+        protein: Math.round(result.protein),
+        eatingOut,
+        restaurant: eatingOut ? restaurant.trim() : "",
+      });
       setQuickText("");
+      setEatingOut(false);
+      setRestaurant("");
     } catch (_e) {
       setParseError("Couldn't estimate that meal — try rephrasing or use manual entry.");
     } finally {
@@ -97,10 +187,17 @@ export default function App() {
     const cal = parseFloat(manualForm.calories);
     const pro = parseFloat(manualForm.protein);
     if (!manualForm.name.trim() || isNaN(cal) || isNaN(pro)) return;
-    const entry = { name: manualForm.name.trim(), calories: Math.round(cal), protein: Math.round(pro) };
+    const entry = {
+      name: manualForm.name.trim(),
+      calories: Math.round(cal),
+      protein: Math.round(pro),
+      mealType: manualForm.mealType || autoMealType(),
+      eatingOut: manualForm.eatingOut,
+      restaurant: manualForm.eatingOut ? manualForm.restaurant.trim() : "",
+    };
     addEntry(entry);
-    if (manualForm.saveFav) addFavorite(entry);
-    setManualForm({ name: "", calories: "", protein: "", saveFav: false });
+    if (manualForm.saveFav) addFavorite({ name: entry.name, calories: entry.calories, protein: entry.protein });
+    setManualForm(EMPTY_MANUAL_FORM);
     setShowManual(false);
   };
 
@@ -141,12 +238,11 @@ export default function App() {
     try {
       const base64 = await fileToBase64(file);
       const result = await scanLabel({ image: base64, mediaType: file.type || "image/jpeg" });
-      // Pre-fill manual entry for review before logging rather than auto-adding an estimate
       setManualForm({
+        ...EMPTY_MANUAL_FORM,
         name: result.name || "Scanned item",
         calories: String(Math.round(result.calories)),
         protein: String(Math.round(result.protein)),
-        saveFav: false,
       });
       setShowManual(true);
     } catch (_e) {
@@ -156,10 +252,27 @@ export default function App() {
     }
   };
 
+  const handleBarcodeResult = (product) => {
+    setShowScanner(false);
+    const label = product.perServing === false ? `${product.name} (per 100g — adjust for your serving)` : product.name;
+    setManualForm({
+      ...EMPTY_MANUAL_FORM,
+      name: label,
+      calories: String(Math.round(product.calories)),
+      protein: String(Math.round(product.protein)),
+    });
+    setShowManual(true);
+  };
+
+  const handleScannerPhotoFallback = () => {
+    setShowScanner(false);
+    fileInputRef.current && fileInputRef.current.click();
+  };
+
   return (
-    <div style={{ background: COLORS.bg, minHeight: "100vh", color: COLORS.chalk, paddingBottom: 100 }}>
+    <div style={{ background: COLORS.bg, minHeight: "100vh", color: COLORS.chalk, paddingBottom: "calc(100px + env(safe-area-inset-bottom))" }}>
       {/* Header */}
-      <div style={{ padding: "20px 16px 12px", borderBottom: `1px solid ${COLORS.line}` }}>
+      <div style={{ padding: "calc(20px + env(safe-area-inset-top)) 16px 12px", borderBottom: `1px solid ${COLORS.line}` }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div style={{ ...display, fontSize: 20, letterSpacing: "0.08em" }}>PLATE LOG</div>
           <button
@@ -184,8 +297,24 @@ export default function App() {
 
       {/* Stats */}
       <div style={{ display: "flex", gap: 10, padding: 16 }}>
-        <StatCard label="CALORIES" consumed={consumedCal} goal={goals.calories} color={COLORS.cal} overColor={COLORS.danger} unit="" />
-        <StatCard label="PROTEIN" consumed={consumedProtein} goal={goals.protein} color={COLORS.protein} overColor={COLORS.danger} unit="g" />
+        <StatCard
+          label="CALORIES"
+          consumed={consumedCal}
+          goal={goals.calories}
+          color={COLORS.cal}
+          overColor={COLORS.danger}
+          unit=""
+          avg={weeklyAvg ? { value: weeklyAvg.calories, days: weeklyAvg.days } : null}
+        />
+        <StatCard
+          label="PROTEIN"
+          consumed={consumedProtein}
+          goal={goals.protein}
+          color={COLORS.protein}
+          overColor={COLORS.danger}
+          unit="g"
+          avg={weeklyAvg ? { value: weeklyAvg.protein, days: weeklyAvg.days } : null}
+        />
       </div>
 
       {/* Suggest button */}
@@ -253,7 +382,7 @@ export default function App() {
       <div style={{ padding: "0 16px 16px" }}>
         <input ref={fileInputRef} type="file" accept="image/*" capture="environment" onChange={handleScanFile} style={{ display: "none" }} />
         <button
-          onClick={() => fileInputRef.current && fileInputRef.current.click()}
+          onClick={() => setShowScanner(true)}
           disabled={scanning}
           style={{
             width: "100%",
@@ -273,10 +402,38 @@ export default function App() {
           }}
         >
           {scanning ? <Loader2 size={14} className="animate-spin" /> : <Camera size={14} color={COLORS.cal} />}
-          {scanning ? "READING LABEL..." : "SCAN BARCODE OR NUTRITION LABEL"}
+          {scanning ? "READING LABEL..." : "SCAN ITEM"}
         </button>
         {scanError && <div style={{ color: COLORS.danger, fontSize: 12, marginTop: 6 }}>{scanError}</div>}
       </div>
+
+      {/* Frequency-based quick access */}
+      {quickAccess.length > 0 && (
+        <div style={{ padding: "0 16px 16px" }}>
+          <div style={{ ...mono, fontSize: 11, color: COLORS.chalkDim, letterSpacing: "0.12em", marginBottom: 8 }}>QUICK ADD</div>
+          <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 2 }}>
+            {quickAccess.map((f) => (
+              <button
+                key={f.id}
+                onClick={() => logFavorite(f)}
+                style={{
+                  flexShrink: 0,
+                  background: COLORS.surface,
+                  border: `1px solid ${COLORS.line}`,
+                  borderRadius: 20,
+                  padding: "8px 14px",
+                  color: COLORS.chalk,
+                  fontSize: 12,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {f.name}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Saved meals */}
       <div style={{ padding: "0 16px 16px" }}>
@@ -357,62 +514,116 @@ export default function App() {
 
       {/* Ledger */}
       <div style={{ padding: "0 16px" }}>
-        <div style={{ ...mono, fontSize: 11, color: COLORS.chalkDim, letterSpacing: "0.12em", marginBottom: 8 }}>
-          LOGGED — {entries.length}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+          <div style={{ ...mono, fontSize: 11, color: COLORS.chalkDim, letterSpacing: "0.12em" }}>LOGGED — {entries.length}</div>
+          {prevDayEntries.length > 0 && (
+            <button
+              onClick={copyPrevDay}
+              style={{
+                background: "none",
+                border: "none",
+                color: COLORS.chalkDim,
+                cursor: "pointer",
+                ...mono,
+                fontSize: 11,
+                letterSpacing: "0.06em",
+                display: "flex",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <RotateCcw size={12} /> {fmtHeader(date) === "TODAY" ? "COPY YESTERDAY" : "COPY PREVIOUS DAY"}
+            </button>
+          )}
         </div>
         {entries.length === 0 && (
           <div
             style={{
               color: COLORS.chalkDim,
               fontSize: 13,
-              padding: "20px 0",
+              padding: "20px 16px",
               textAlign: "center",
               border: `1px dashed ${COLORS.line}`,
               borderRadius: 8,
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              alignItems: "center",
             }}
           >
-            Nothing logged yet. Describe a meal below to get started.
+            <span>Nothing logged yet. Describe a meal below to get started.</span>
+            {prevDayEntries.length > 0 && (
+              <button
+                onClick={copyPrevDay}
+                style={{
+                  background: COLORS.surfaceRaised,
+                  border: `1px solid ${COLORS.line}`,
+                  borderRadius: 6,
+                  padding: "8px 14px",
+                  color: COLORS.chalk,
+                  ...mono,
+                  fontSize: 11,
+                  letterSpacing: "0.06em",
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                <RotateCcw size={12} /> {fmtHeader(date) === "TODAY" ? "COPY YESTERDAY'S LOG" : "COPY PREVIOUS DAY'S LOG"}
+              </button>
+            )}
           </div>
         )}
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {entries.map((e) => (
-            <div
-              key={e.id}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                background: COLORS.surface,
-                border: `1px solid ${COLORS.line}`,
-                borderRadius: 8,
-                padding: "10px 12px",
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{e.name}</div>
-                <div style={{ ...mono, fontSize: 11, color: COLORS.chalkDim, marginTop: 2 }}>{e.time}</div>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 12, flexShrink: 0 }}>
-                <div style={{ ...mono, fontSize: 12, textAlign: "right" }}>
-                  <div style={{ color: COLORS.cal }}>{e.calories} cal</div>
-                  <div style={{ color: COLORS.protein }}>{e.protein}g pro</div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          {MEAL_TYPES.map((mt) => {
+            const group = entries.filter((e) => (e.mealType || "snack") === mt);
+            if (group.length === 0) return null;
+            return (
+              <div key={mt}>
+                <div style={{ ...mono, fontSize: 10, color: COLORS.chalkDim, letterSpacing: "0.1em", marginBottom: 6 }}>{MEAL_LABELS[mt]}</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {group.map((e) => (
+                    <EntryRow key={e.id} entry={e} onCycleMeal={() => cycleMeal(e.id)} onDelete={() => deleteEntry(e.id)} />
+                  ))}
                 </div>
-                <button
-                  onClick={() => deleteEntry(e.id)}
-                  style={{ background: "none", border: "none", color: COLORS.chalkDim, cursor: "pointer", padding: 4 }}
-                >
-                  <Trash2 size={15} />
-                </button>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
       {/* Sticky add bar */}
-      <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: COLORS.bg, borderTop: `1px solid ${COLORS.line}`, padding: 12 }}>
+      <div
+        style={{
+          position: "fixed",
+          bottom: 0,
+          left: 0,
+          right: 0,
+          background: COLORS.bg,
+          borderTop: `1px solid ${COLORS.line}`,
+          padding: "12px 12px calc(12px + env(safe-area-inset-bottom))",
+        }}
+      >
         {parseError && <div style={{ color: COLORS.danger, fontSize: 12, marginBottom: 6 }}>{parseError}</div>}
         <div style={{ display: "flex", gap: 8 }}>
+          <button
+            onClick={() => setEatingOut((v) => !v)}
+            title="Eating out"
+            style={{
+              flexShrink: 0,
+              width: 44,
+              background: eatingOut ? COLORS.proteinSoft : COLORS.surface,
+              border: `1px solid ${eatingOut ? COLORS.protein : COLORS.line}`,
+              borderRadius: 8,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              cursor: "pointer",
+            }}
+          >
+            <UtensilsCrossed size={16} color={eatingOut ? COLORS.chalk : COLORS.chalkDim} />
+          </button>
           <input
             value={quickText}
             onChange={(e) => setQuickText(e.target.value)}
@@ -449,6 +660,25 @@ export default function App() {
             {parsing ? <Loader2 size={18} color={COLORS.chalk} className="animate-spin" /> : <Plus size={18} color={COLORS.chalk} />}
           </button>
         </div>
+        {eatingOut && (
+          <input
+            value={restaurant}
+            onChange={(e) => setRestaurant(e.target.value)}
+            placeholder="Restaurant name (optional)"
+            style={{
+              width: "100%",
+              boxSizing: "border-box",
+              marginTop: 8,
+              background: COLORS.surface,
+              border: `1px solid ${COLORS.line}`,
+              borderRadius: 8,
+              padding: "8px 12px",
+              color: COLORS.chalk,
+              fontSize: 13,
+              outline: "none",
+            }}
+          />
+        )}
         <button
           onClick={() => setShowManual(true)}
           style={{ background: "none", border: "none", color: COLORS.chalkDim, ...mono, fontSize: 11, marginTop: 8, cursor: "pointer", letterSpacing: "0.06em" }}
@@ -477,12 +707,20 @@ export default function App() {
             <Field label="MEAL NAME" value={manualForm.name} onChange={(v) => setManualForm((f) => ({ ...f, name: v }))} />
             <Field label="CALORIES" value={manualForm.calories} onChange={(v) => setManualForm((f) => ({ ...f, calories: v }))} type="number" />
             <Field label="PROTEIN (g)" value={manualForm.protein} onChange={(v) => setManualForm((f) => ({ ...f, protein: v }))} type="number" />
+            <MealTypePicker value={manualForm.mealType || autoMealType()} onChange={(mt) => setManualForm((f) => ({ ...f, mealType: mt }))} />
             <label style={{ display: "flex", alignItems: "center", gap: 8, ...mono, fontSize: 12, color: COLORS.chalkDim, cursor: "pointer" }}>
               <input
                 type="checkbox"
-                checked={manualForm.saveFav}
-                onChange={(e) => setManualForm((f) => ({ ...f, saveFav: e.target.checked }))}
+                checked={manualForm.eatingOut}
+                onChange={(e) => setManualForm((f) => ({ ...f, eatingOut: e.target.checked }))}
               />
+              EATING OUT
+            </label>
+            {manualForm.eatingOut && (
+              <Field label="RESTAURANT (OPTIONAL)" value={manualForm.restaurant} onChange={(v) => setManualForm((f) => ({ ...f, restaurant: v }))} />
+            )}
+            <label style={{ display: "flex", alignItems: "center", gap: 8, ...mono, fontSize: 12, color: COLORS.chalkDim, cursor: "pointer" }}>
+              <input type="checkbox" checked={manualForm.saveFav} onChange={(e) => setManualForm((f) => ({ ...f, saveFav: e.target.checked }))} />
               ALSO SAVE AS A QUICK-LOG MEAL
             </label>
             <button
@@ -511,6 +749,16 @@ export default function App() {
           </div>
         </Modal>
       )}
+
+      {/* Barcode scanner */}
+      {showScanner && (
+        <Suspense fallback={null}>
+          <ScannerModal onClose={() => setShowScanner(false)} onResult={handleBarcodeResult} onPhotoFallback={handleScannerPhotoFallback} />
+        </Suspense>
+      )}
+
+      {/* Undo toast */}
+      {toast && <Toast message={toast.message} onUndo={toast.onUndo} onDismiss={dismissToast} />}
     </div>
   );
 }

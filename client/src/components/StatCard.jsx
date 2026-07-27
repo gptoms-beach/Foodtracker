@@ -1,7 +1,7 @@
 import { COLORS, mono, display } from "../theme.js";
 import PlateBar from "./PlateBar.jsx";
 
-export default function StatCard({ label, consumed, goal, color, overColor, unit }) {
+export default function StatCard({ label, consumed, goal, color, overColor, unit, avg }) {
   const pct = goal > 0 ? (consumed / goal) * 100 : 0;
   const remaining = goal - consumed;
   return (
@@ -28,6 +28,12 @@ export default function StatCard({ label, consumed, goal, color, overColor, unit
       <div style={{ ...mono, fontSize: 11, color: remaining >= 0 ? COLORS.chalkDim : COLORS.danger, marginTop: 6 }}>
         {remaining >= 0 ? `${Math.round(remaining)}${unit} left` : `${Math.round(-remaining)}${unit} over`}
       </div>
+      {avg != null && (
+        <div style={{ ...mono, fontSize: 10, color: COLORS.chalkDim, marginTop: 4, opacity: 0.8 }}>
+          {Math.round(avg.value)}
+          {unit} avg · {avg.days}d
+        </div>
+      )}
     </div>
   );
 }
